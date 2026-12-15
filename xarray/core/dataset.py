@@ -7706,7 +7706,16 @@ class Dataset(
             {
                 **dict(zip(non_extension_array_columns, data, strict=True)),
                 **{
-                    c: self.variables[c].data
+                    c: (
+                        self.variables[c].data
+                        if self.variables[c].ndim == 1
+                        else self.variables[c].data.reshape(-1).take(
+                            np.arange(self.variables[c].size)
+                            .reshape(self.variables[c].shape)
+                            .transpose(tuple(self.variables[c].dims.index(dim) for dim in ordered_dims))
+                            .ravel()
+                        )
+                    )
                     for c in extension_array_columns_same_index
                 },
             },
@@ -7927,6 +7936,7 @@ class Dataset(
             )
 
         arrays: list[tuple[Hashable, np.ndarray]] = []
+        preserved: dict[Hashable, Any] = {}
         extension_arrays: list[tuple[Hashable, pd.Series]] = []
         for k, v in dataframe.items():
             if not is_allowed_extension_array(v) or isinstance(
@@ -7948,7 +7958,17 @@ class Dataset(
                 xr_idx = PandasIndex(lev, dim)
                 indexes[dim] = xr_idx
                 index_vars.update(xr_idx.create_variables())
-            arrays += [(k, np.asarray(v)) for k, v in extension_arrays]
+            for k, v in extension_arrays:
+                if not sparse and isinstance(
+                    v.array, (pd.arrays.IntegerArray, pd.arrays.BooleanArray, pd.arrays.FloatingArray)
+                ):
+                    # Align missing combinations and unsorted rows before reshaping.
+                    full = pd.MultiIndex.from_product(idx.levels, names=idx.names)
+                    aligned = v.reindex(full).array
+                    obj_data = aligned.reshape(tuple(map(len, idx.levels)))
+                    preserved[k] = obj_data
+                else:
+                    arrays.append((k, np.asarray(v)))
             extension_arrays = []
         else:
             index_name = idx.name if idx.name is not None else "index"
@@ -7963,6 +7983,8 @@ class Dataset(
             obj._set_sparse_data_from_dataframe(idx, arrays, dims)
         else:
             obj._set_numpy_data_from_dataframe(idx, arrays, dims)
+        for name, data in preserved.items():
+            obj[name] = (dims, data)
         for name, extension_array in extension_arrays:
             obj[name] = (dims, extension_array)
         return obj[dataframe.columns] if len(dataframe.columns) else obj
